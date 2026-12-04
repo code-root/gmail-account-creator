@@ -60,3 +60,9 @@ coverage/
 gpm-data/
 
 
+
+.env
+.profiles/
+run*.log
+results.json
+summary.json

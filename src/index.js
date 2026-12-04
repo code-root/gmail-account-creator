@@ -12,6 +12,7 @@ import proxyManager from './utils/proxy-manager.js';
 import nameGenerator from './utils/name-generator.js';
 import { createAndStartProfile as createAndStartGPMProfile } from './gpmlogin/profile.js';
 import { createAndStartProfile as createAndStartDolphinProfile } from './dolphin/profile.js';
+import { createAndStartProfile as createAndStartLocalProfile } from './local/profile.js';
 import { createGmailAccount } from './gmail/creator.js';
 import config from './config.js';
 import fs from 'fs';
@@ -69,12 +70,13 @@ async function createAccount(accountNumber = null) {
     try {
         logger.info(`${accountLabel} === Starting Gmail Account Creation ===`);
 
-        // Step 1: Get proxy
+        // Step 1: Get proxy (optional for the local profile, which can run on
+        // the host IP; GPM/Dolphin profiles still need one)
         proxy = proxyManager.getNextProxy();
-        if (!proxy) {
+        if (!proxy && (config.profileService || 'gpm') !== 'local') {
             throw new Error('No proxies available');
         }
-        logger.info(`${accountLabel} Proxy selected`, { proxy: proxy.ip });
+        logger.info(`${accountLabel} Proxy selected`, { proxy: proxy ? proxy.ip : 'none (local IP)' });
 
         // Step 2: Generate account data
         const accountData = nameGenerator.generateAccountData();
@@ -90,7 +92,9 @@ async function createAccount(accountNumber = null) {
         logger.info(`${accountLabel} Creating ${profileService.toUpperCase()} profile`, { name: profileName });
         
         // Format proxy according to service
-        if (profileService === 'dolphin') {
+        if (profileService === 'local') {
+            profile = await createAndStartLocalProfile(profileName, proxy);
+        } else if (profileService === 'dolphin') {
             // Dolphin Anty proxy format
             const dolphinProxy = proxy ? {
                 ip: proxy.ip,

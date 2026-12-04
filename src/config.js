@@ -75,8 +75,9 @@ if (config.profileService === 'gpm') {
     if (!config.dolphin.folderId) {
         console.warn('⚠ DOLPHIN_FOLDER_ID is not set. Profiles will be created in default folder');
     }
+} else if (config.profileService === 'local') {
+    // Local Chrome profile: no service credentials needed, just the binary.
 } else {
-    console.warn(`⚠ Unknown PROFILE_SERVICE: ${config.profileService}. Using default: gpm`);
     config.profileService = 'gpm';
 }
 

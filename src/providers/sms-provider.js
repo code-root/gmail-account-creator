@@ -177,6 +177,25 @@ async function loadProvider() {
         };
         
         console.log('📱 Using SMS Provider: 5SIM Legacy API (api1.5sim.net)');
+    } else if (SMS_PROVIDER === 'fivesim-v1' || SMS_PROVIDER === '5sim-v1') {
+        // 5SIM v1 REST API (api1.5sim.net legacy stub is retired)
+        const v1 = await import('./fivesim-v1.js');
+        smsProvider = {
+            getBalance: v1.getBalance,
+            buyNumber: (service, country, operator, options) =>
+                v1.buyNumberAndGetSMS(service, country, operator, options),
+            buyNumberAndGetSMS: v1.buyNumberAndGetSMS,
+            getOrderStatus: v1.getOrderStatus,
+            waitForSMS: v1.waitForSMS,
+            cancelOrder: v1.cancelOrder,
+            finishOrder: v1.finishOrder,
+            requestResend: v1.requestResend,
+            reportNumberUsed: null,
+            setOrderStatus: v1.setOrderStatus,
+            serviceName: '5SIM v1',
+            providerType: 'fivesim-v1'
+        };
+        console.log('📱 Using SMS Provider: 5SIM v1 API (5sim.net/v1)');
     } else {
         // Use SMS Verification API (default)
         const smsVerifyApi = await import('./sms-verification-api.js');

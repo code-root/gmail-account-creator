@@ -38,9 +38,9 @@ function getCountrySelection() {
     // Check which SMS provider is being used
     const smsProvider = (process.env.SMS_PROVIDER || 'sms-verification').toLowerCase().trim();
     
-    // If using 5SIM Legacy, use FIVESIM_COUNTRY from .env directly
+    // If using 5SIM (legacy or v1), use FIVESIM_COUNTRY from .env directly
     // إذا كان يستخدم 5SIM Legacy، استخدم FIVESIM_COUNTRY من .env مباشرة
-    if (smsProvider === 'fivesim-legacy' || smsProvider === '5sim-legacy') {
+    if (['fivesim-legacy', '5sim-legacy', 'fivesim-v1', '5sim-v1'].includes(smsProvider)) {
         const fivesimCountry = process.env.FIVESIM_COUNTRY || 'england';
         const selectedCountry = {
             code: fivesimCountry, // Use country name directly for 5SIM Legacy
@@ -109,6 +109,10 @@ function getCountrySelection() {
 
 const GMAIL_URL = 'https://gmail.com';
 const GMAIL_SIGNUP_URL = 'https://accounts.google.com/signup';
+// Direct entry point: skips the fragile gmail.com dropdown menu and pins the
+// locale so the English aria-label selectors below keep matching.
+const SIGNUP_ENTRY_URL =
+    'https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp&hl=en';
 
 /**
  * Human-like typing with random delays, occasional mistakes, and natural pauses
@@ -439,6 +443,30 @@ export async function createGmailAccount(page, accountData) {
             const currentUrl = page.url();
             const pageInfo = await detectGmailPage(page);
             
+            if (currentUrl.includes('/signup/error')) {
+                const reason = await page
+                    .evaluate(() => (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 300))
+                    .catch(() => '');
+                logger.warn('Google signup error page', { reason });
+                if (!globalThis.__gacErrorShot) {
+                    globalThis.__gacErrorShot = true;
+                    const shot = `/tmp/gac-error-${Date.now()}.png`;
+                    await page.screenshot({ path: shot }).catch(() => {});
+                    logger.warn('Error screenshot saved', { shot });
+                    await page
+                        .evaluate(() => ({
+                            url: location.href,
+                            inputs: [...document.querySelectorAll('input')].map((i) => ({
+                                n: i.name,
+                                v: i.value,
+                                t: i.type
+                            }))
+                        }))
+                        .then((d) => logger.warn('Error page inputs', d))
+                        .catch(() => {});
+                }
+            }
+
             // Check if we're still on password page - if so, fill password and click Next
             // التحقق من أننا ما زلنا في صفحة كلمة المرور - إذا كان الأمر كذلك، املأ كلمة المرور واضغط Next
             if ((currentUrl.includes('/password') || 
@@ -568,15 +596,17 @@ export async function createGmailAccount(page, accountData) {
  */
 async function navigateToSignUp(page) {
     try {
-        logger.info('Navigating to Gmail signin page first');
+        logger.info('Navigating to Gmail signup entry URL');
+
+        await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' }).catch(() => {});
         
         // Step 1: Navigate directly to Gmail signin page (where Create account button is)
         // Try with different wait strategies if proxy auth fails
         // محاولة باستراتيجيات انتظار مختلفة إذا فشلت مصادقة البروكسي
         try {
-            await page.goto(GMAIL_URL, { 
-                waitUntil: 'networkidle2', 
-                timeout: 60000 
+            await page.goto(SIGNUP_ENTRY_URL, {
+                waitUntil: 'networkidle2',
+                timeout: 60000
             });
         } catch (gotoError) {
             // If proxy auth error, try with domcontentloaded (faster, less strict)
@@ -586,9 +616,9 @@ async function navigateToSignUp(page) {
                 logger.warn('Proxy auth error detected, retrying with domcontentloaded', { 
                     error: gotoError.message 
                 });
-                await page.goto(GMAIL_URL, { 
-                    waitUntil: 'domcontentloaded', 
-                    timeout: 30000 
+                await page.goto(SIGNUP_ENTRY_URL, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 30000
                 });
                 // Wait a bit for page to load
                 await page.waitForTimeout(3000);
@@ -597,7 +627,7 @@ async function navigateToSignUp(page) {
             }
         }
         
-        logger.info('Navigated to Gmail signin page');
+        logger.info('Signup page loaded');
    
     } catch (error) {
         logger.error('Failed to navigate to sign up page', { 
@@ -976,6 +1006,34 @@ async function clickCreateOwnGmailAddress(page) {
  * Fill username (email) and password
  * ملء اسم المستخدم (البريد الإلكتروني) وكلمة المرور
  */
+/**
+ * Fill the password screen when it is the current page.
+ */
+async function fillPasswordIfPresent(page, accountData) {
+    if (!accountData || !accountData.password) return false;
+    const url = page.url();
+    if (!url.includes('/password') && !url.includes('/pwd')) {
+        const detected = await detectGmailPage(page);
+        if (!detected || detected.type !== 'PASSWORD_INPUT') return false;
+    }
+    await page.waitForTimeout(1500);
+    const fields = await page.$$('input[type="password"]');
+    for (const field of fields.slice(0, 2)) {
+        const visible = await field
+            .evaluate((el) => el.offsetParent !== null && !el.disabled)
+            .catch(() => false);
+        if (!visible) continue;
+        await field.click({ clickCount: 3 });
+        await page.keyboard.press('Delete');
+        await field.type(accountData.password, { delay: 60 });
+    }
+    await page.waitForTimeout(600);
+    await clickNextButton(page);
+    await page.waitForTimeout(3000);
+    logger.info('Password entered and submitted');
+    return true;
+}
+
 async function fillUsernameAndPassword(page, accountData) {
     try {
         logger.info('Filling username and password');
@@ -1168,8 +1226,9 @@ async function fillUsernameAndPassword(page, accountData) {
                     username: selected.username 
                 });
                 
-                // Click Next button after selecting
-                await page.waitForTimeout(1000);
+                // Click Next button after selecting (let the radio settle first;
+                // submitting within a second of the click trips the risk check)
+                await page.waitForTimeout(2500);
                 await clickNextButton(page);
                 await page.waitForTimeout(2000);
                 
@@ -1180,7 +1239,9 @@ async function fillUsernameAndPassword(page, accountData) {
                     // Continue to fill username if needed
                 } else {
                     logger.info('Navigated away from suggested emails page after selection');
-                    // The selected email was accepted, we can skip username input
+                    // The selected email was accepted; the next screen is the
+                    // password form, so fill it here instead of returning blind.
+                    await fillPasswordIfPresent(page, accountData);
                     return;
                 }
             } else {
@@ -1563,6 +1624,35 @@ async function fillUsernameAndPassword(page, accountData) {
  * Fill birthday and gender form
  * ملء نموذج تاريخ الميلاد والجنس
  */
+/**
+ * Select an option in a Google Material (jsname-keyed) dropdown.
+ * Absolute XPaths in this flow rot every time Google reshapes the DOM;
+ * jsname is stable. Returns true when an option was clicked.
+ */
+async function selectGoogleDropdown(page, jsname, matchText) {
+    const opened = await page.evaluate((jsn) => {
+        const el = document.querySelector(`div[jsname="${jsn}"]`);
+        if (!el) return false;
+        el.scrollIntoView({ block: 'center' });
+        el.click();
+        return true;
+    }, jsname).catch(() => false);
+    if (!opened) return false;
+
+    await page.waitForTimeout(900);
+
+    return page.evaluate((txt) => {
+        const opts = Array.from(document.querySelectorAll('[role="option"]'));
+        const want = txt.toLowerCase();
+        const hit =
+            opts.find((o) => o.textContent.trim().toLowerCase() === want) ||
+            opts.find((o) => o.textContent.toLowerCase().includes(want));
+        if (!hit) return false;
+        hit.click();
+        return true;
+    }, matchText).catch(() => false);
+}
+
 async function fillBirthdayAndGenderForm(page, accountData) {
     try {
         logger.info('Filling birthday and gender form');
@@ -1682,6 +1772,14 @@ async function fillBirthdayAndGenderForm(page, accountData) {
                     continue;
                 }
             }
+        }
+
+        if (!monthFilled) {
+            // jsname dropdown: survives the DOM reshuffles that rot the XPaths above
+            const monthNamesFull = ['January', 'February', 'March', 'April', 'May', 'June',
+                'July', 'August', 'September', 'October', 'November', 'December'];
+            monthFilled = await selectGoogleDropdown(page, 'O1htCb', monthNamesFull[birthMonth - 1]);
+            if (monthFilled) logger.info('Month selected via jsname dropdown', { month: birthMonth });
         }
 
         if (!monthFilled) {
@@ -1837,6 +1935,11 @@ async function fillBirthdayAndGenderForm(page, accountData) {
                     continue;
                 }
             }
+        }
+
+        if (!genderFilled) {
+            genderFilled = await selectGoogleDropdown(page, 'ZU2VHd', genderText);
+            if (genderFilled) logger.info('Gender selected via jsname dropdown', { gender: genderText });
         }
 
         if (!genderFilled) {
@@ -2411,6 +2514,39 @@ async function handlePhoneVerification(page, accountData = null) {
         }
 
         if (!phoneEntered) {
+            const dbg = await page
+                .evaluate(() => ({
+                    url: location.href,
+                    inputs: [...document.querySelectorAll('input')].map((i) => ({
+                        n: i.name,
+                        t: i.type,
+                        al: i.getAttribute('aria-label'),
+                        jsn: i.getAttribute('jsname'),
+                        vis: !!i.offsetParent
+                    })),
+                    body: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 200)
+                }))
+                .catch(() => ({}));
+            logger.warn('Phone page inputs', dbg);
+
+            if (page.url().includes('crossflowverification')) {
+                const qr = await page
+                    .evaluate(() => ({
+                        imgs: [...document.querySelectorAll('img')].map((i) => i.src.slice(0, 160)),
+                        canvases: document.querySelectorAll('canvas').length,
+                        links: [...document.querySelectorAll('a')].map((a) => a.href.slice(0, 160)),
+                        urls: (
+                            document.body.innerHTML.match(
+                                /https:\/\/accounts\.google\.com\/[^"'\\ ]{20,220}/g
+                            ) || []
+                        ).slice(0, 5)
+                    }))
+                    .catch(() => ({}));
+                logger.warn('QR cross-flow payload', qr);
+            }
+            await page
+                .screenshot({ path: `/tmp/gac-phone-${Date.now()}.png` })
+                .catch(() => {});
             throw new Error('Could not find phone number input field');
         }
 
